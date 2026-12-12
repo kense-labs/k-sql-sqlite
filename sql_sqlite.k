@@ -60,3 +60,64 @@ fn export_sqlite(db: Database&, out: u8[>..]&) -> bool {
     }
     be16(page, 4101, pos - 4096); out.append(page); return true;
 }
+
+// SQLite WAL format https://sqlite.org/fileformat.html#walformat
+struct Recovery { frames: i64 = 0, commits: i64 = 0, ignored: i64 = 0, pages: i64 = 0 }
+struct WalSum { a: i64 = 0, b: i64 = 0 }
+fn word(data: const u8[:], at: i64, little: bool) -> i64 {
+    var x = 0;
+    for i in 4 { let j = if little { 3 - i } else { i }; x = x * 256 + data[at + j]; }
+    return x;
+}
+fn checksum(data: const u8[:], little: bool, sum: WalSum&) {
+    for i in (data.len / 8) {
+        sum.a = (sum.a + word(data, i * 8, little) + sum.b) & 4294967295;
+        sum.b = (sum.b + word(data, i * 8 + 4, little) + sum.a) & 4294967295;
+    }
+}
+fn matches_sum(data: const u8[:], at: i64, sum: WalSum&) -> bool {
+    return word(data, at, false) == sum.a && word(data, at + 4, false) == sum.b;
+}
+// Input must be an immutable matching pair. Never checkpoint a live database.
+fn recover_wal(base: const u8[:], wal: const u8[:], out: u8[>..]&, info: Recovery&) -> i64 {
+    let cap = 67108864;
+    if base.len > cap || wal.len > cap { return 2; }
+    if base.len < 100 || base[..16] != "SQLite format 3\0" || base[18] != 2 || base[19] != 2 { return 1; }
+    var size = (base[16] as i64) * 256 + base[17];
+    if size == 1 { size = 65536; }
+    if size < 512 || (size & (size - 1)) != 0 || base.len % size != 0 { return 1; }
+    var r = Recovery { 0, 0, 0, base.len / size };
+    if wal.len == 0 { var copy = str(base); out.clear(); out.append(copy); info = r; return 0; }
+    if wal.len < 32 { return 1; }
+    let magic = word(wal, 0, false); let little = magic == 0x377f0682;
+    if (!little && magic != 0x377f0683) || word(wal, 4, false) != 3007000 || word(wal, 8, false) != size { return 1; }
+    var sum = WalSum { .. }; checksum(wal[..24], little, sum);
+    if !matches_sum(wal, 24, sum) { return 1; }
+    let stride = size + 24;
+    for i in ((wal.len - 32) / stride) {
+        let at = 32 + i * stride;
+        if wal[at + 8..at + 16] != wal[16..24] { break; }
+        checksum(wal[at..at + 8], little, sum); checksum(wal[at + 24..at + stride], little, sum);
+        if !matches_sum(wal, at + 16, sum) { break; }
+        let page = word(wal, at, false); let pages = word(wal, at + 4, false);
+        if page == 0 { return 1; }
+        if page > cap / size || pages > cap / size { return 2; }
+        if pages != 0 { r.frames = i + 1; r.pages = pages; r.commits += 1; }
+    }
+    r.ignored = wal.len - 32 - stride * r.frames;
+    var offsets: i64[>..] = [];
+    for i in r.pages { offsets.push(-1); }
+    for i in r.frames {
+        let at = 32 + i * stride; let page = word(wal, at, false);
+        if page <= r.pages { offsets[page - 1] = at + 24; }
+    }
+    var image = str("");
+    for i in r.pages {
+        let pos = offsets[i];
+        if pos >= 0 { image.append(wal[pos..pos + size]); }
+        else if (i + 1) * size <= base.len { image.append(base[i * size..(i + 1) * size]); }
+        else { return 1; }
+    }
+    if image[..20] != base[..20] { return 1; }
+    out.clear(); out.append(image); info = r; return 0;
+}
