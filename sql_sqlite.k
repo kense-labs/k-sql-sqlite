@@ -1,6 +1,7 @@
 namespace sql_sqlite;
 
 import std;
+import os;
 
 struct Database { live: bool = false, n: i64 = 0, mark: i64 = -1, rows: u8[..57][64] = [default<u8[..57]>(); 64] }
 struct Statement { op: i64 = 0, value: u8[..57] = "", bound: bool = false }
@@ -120,4 +121,92 @@ fn recover_wal(base: const u8[:], wal: const u8[:], out: u8[>..]&, info: Recover
     }
     if image[..20] != base[..20] { return 1; }
     out.clear(); out.append(image); info = r; return 0;
+}
+
+fn store32(dst: u8[:], pos: i64, v: i64) {
+    for j in 4 { dst[pos + j] = (v >> (24 - 8 * j)) as! u8; }
+}
+fn new_log(size: i64, log: u8[>..]&, sum: WalSum&) {
+    var h: u8[32] = [0; 32];
+    store32(h, 0, 0x377f0683); store32(h, 4, 3007000); store32(h, 8, size);
+    let seed = random_seed();
+    for j in 8 { h[16 + j] = (seed >> (j * 8)) as! u8; }
+    checksum(h[..24], false, sum); store32(h, 24, sum.a); store32(h, 28, sum.b);
+    log.append(h);
+}
+// Append changed pages to a verified log. A commit page count is only set on
+// the last frame. Caller supplies the complete proposed database image.
+fn encode_delta(current: const u8[:], wal: const u8[:], target: const u8[:], out: u8[>..]&) -> i64 {
+    if target.len > 67108864 { return 2; }
+    if current.len < 100 || target.len < 100 || target[..21] != current[..21] { return 1; }
+    var size = (current[16] as i64) * 256 + current[17]; if size == 1 { size = 65536; }
+    if size < 512 || (size & (size - 1)) != 0 || (wal.len != 0 && (wal.len < 32 || (wal.len - 32) % (size + 24) != 0)) { return 1; }
+    let pages = target.len / size;
+    if target.len % size != 0 || pages != word(target, 28, false) { return 1; }
+    var changed: i64[>..] = [];
+    for i in pages {
+        let at = i * size;
+        if at + size > current.len || target[at..at + size] != current[at..at + size] { changed.push(i); }
+    }
+    if changed.len == 0 && current.len != target.len { changed.push(0); }
+    if changed.len == 0 { var copy = str(wal); out.clear(); out.append(copy); return 0; }
+    let start = if wal.len == 0 { 32 } else { wal.len };
+    if start + changed.len * (size + 24) > 67108864 { return 2; }
+    var log = str(wal); var sum = WalSum { .. };
+    if wal.len == 0 { new_log(size, log, sum); }
+    else {
+        let pos = if wal.len == 32 { 24 } else { wal.len - size - 8 };
+        sum = WalSum { word(wal, pos, false), word(wal, pos + 4, false) };
+    }
+    let little = log[3] == 130;
+    for j in changed.len {
+        let i = changed[j]; let payload = target[i * size..(i + 1) * size];
+        var frame: u8[24] = [0; 24]; store32(frame, 0, i + 1);
+        if j + 1 == changed.len { store32(frame, 4, pages); }
+        for k in 8 { frame[8 + k] = log[16 + k]; }
+        checksum(frame[..8], little, sum); checksum(payload, little, sum);
+        store32(frame, 16, sum.a); store32(frame, 20, sum.b);
+        log.append(frame); log.append(payload);
+    }
+    out.clear(); out.append(log); return 0;
+}
+fn extend_wal(base: const u8[:], wal: const u8[:], expected: const u8[:], target: const u8[:], out: u8[>..]&) -> i64 {
+    var current = str(""); var r = Recovery { .. };
+    let rc = recover_wal(base, wal, current, r); if rc != 0 { return rc; }
+    if r.ignored != 0 { return 3; }
+    if current[..] != expected { return 4; }
+    return encode_delta(current, wal, target, out);
+}
+// Cooperating K processes only. Never share an active database with another driver.
+fn update_store(file: const u8[:], expected: const u8[:], target: const u8[:], checkpoint: bool) -> i64 {
+    if file.len == 0 || file.len > 3800 || contains(file, 0) { return 1; }
+    let lock = str(file, ".writer"); let path = str(file, "-wal");
+    if !symlink(str("writer-", random_seed()), lock) { return if stat_kind(lock, false) != 0 { 5 } else { 6 }; }
+    defer delete_file(lock);
+    if stat_kind(str(file, "-shm"), false) != 0 || stat_kind(str(file, "-journal"), false) != 0 { return 5; }
+    let kind = stat_kind(path, false);
+    if stat_kind(file, false) != 1 || (kind != 0 && kind != 1) { return 6; }
+    if stat_size(file, false) > 67108864 || (kind == 1 && stat_size(path, false) > 67108864) { return 2; }
+    var base = str(""); var wal = str("");
+    if !read_file(file, base) || (kind == 1 && !read_file(path, wal)) { return 6; }
+    var current = str(""); var r = Recovery { .. };
+    let rc = recover_wal(base, wal, current, r); if rc != 0 { return rc; }
+    if r.ignored != 0 { return 3; }
+    if current[..] != expected { return 4; }
+    if checkpoint {
+        if wal.len == 0 { return 0; }
+        if !write_file_atomic(file, current) { return 6; }
+        if !delete_file(path) { return 7; }
+        return 0;
+    }
+    var log = str(""); let result = encode_delta(current, wal, target, log);
+    if result != 0 { return result; }
+    if log.len != wal.len && !write_file_atomic(path, log) { return 6; }
+    return 0;
+}
+fn commit_wal(file: const u8[:], expected: const u8[:], target: const u8[:]) -> i64 {
+    return update_store(file, expected, target, false);
+}
+fn checkpoint_wal(file: const u8[:], expected: const u8[:]) -> i64 {
+    return update_store(file, expected, "", true);
 }
