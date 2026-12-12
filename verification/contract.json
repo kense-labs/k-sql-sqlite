@@ -1,0 +1,8 @@
+{
+  "scope": "纯 K 固定表 items(value TEXT)，内存数据库、单参数插入、读行、计数、提交与回滚。可导出双页 SQLite 3 文件，最多 64 行，每行 57 字节。仅接受 :memory:，未实现通用 SQL、磁盘重开、锁及日志。",
+  "domain": "绑定索引 0 到 3 和长度 0 到 59，检查提交前读取、失败保持及回滚。",
+  "mutant": [
+    "    if st.op != 1 || index != 1 || value.len > 57 { return false; }",
+    "    if st.op != 1 || index != 1 || value.len >= 57 { return false; }"
+  ]
+}
