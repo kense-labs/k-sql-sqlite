@@ -8,6 +8,7 @@ fn main() {
     assert(sql_sqlite::open(":memory:", db) && sql_sqlite::begin(db));
     assert(sql_sqlite::prepare(db, "INSERT INTO items(value) VALUES (?)", insert));
     assert(sql_sqlite::prepare(db, "SELECT value FROM items", query) && sql_sqlite::prepare(db, "SELECT count(*) FROM items", count));
+    assert(!sql_sqlite::prepare(db, "SELECT 1", insert));
     assert(sql_sqlite::bind(insert, 1, "O'Brien") && sql_sqlite::execute(db, insert) == 1);
     var out: u8[>..] = []; assert(sql_sqlite::read(db, query, 0, out) && out[..] == "O'Brien");
     assert(sql_sqlite::execute(db, insert) == -1 && sql_sqlite::rollback(db) && sql_sqlite::execute(db, count) == 0);
