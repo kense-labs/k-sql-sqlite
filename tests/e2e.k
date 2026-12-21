@@ -29,6 +29,7 @@ fn check_replay(db: u8[>..]&) {
     db[18] = 2; db[19] = 2;
     assert(sql_sqlite::recover_wal(db, "", out, r) == 0 && out == db);
     var wal: u8[4152] = [0; 4152]; put32(wal, 0, 0x377f0683); put32(wal, 4, 3007000); put32(wal, 8, 4096);
+    var s_le = sql_sqlite::WalSum { .. }; sql_sqlite::checksum(wal[..24], true, s_le); assert(s_le.a != 0 || s_le.b != 0);
     var sum = sql_sqlite::WalSum { .. }; sql_sqlite::checksum(wal[..24], false, sum);
     put32(wal, 24, sum.a); put32(wal, 28, sum.b);
     put32(wal, 32, 2); put32(wal, 36, 2);
